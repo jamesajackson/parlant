@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import signal
@@ -9,13 +10,13 @@ import sys
 import time
 from typing import Any, Iterator, Literal, TypedDict, Union, cast
 
-from emcie.server.core.logging import Logger
-
 
 SERVER_PORT = 8089
 SERVER_ADDRESS = f"http://localhost:{SERVER_PORT}"
 
 DEFAULT_AGENT_NAME = "Default Agent"
+
+LOGGER = logging.getLogger(__name__)
 
 
 def get_package_path() -> Path:
@@ -32,8 +33,7 @@ def get_package_path() -> Path:
     return package_path
 
 
-CLI_CLIENT_PATH = get_package_path() / "bin/emcie"
-CLI_SERVER_PATH = get_package_path() / "bin/emcie-server"
+CLI_SERVER_PATH = get_package_path() / "src/emcie/server/bin/server.py"
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,6 @@ class ContextOfTest:
     home_dir: Path
     config_file: Path
     index_file: Path
-    logger: Logger
 
 
 class _Agent(TypedDict):
@@ -198,7 +197,7 @@ def run_server(
                     return
                 time.sleep(0.5)
 
-            context.logger.error(
+            LOGGER.error(
                 "Server process had to be killed. stderr="
                 + (process.stderr and process.stderr.read() or "None")
             )
