@@ -83,7 +83,7 @@ class AnthropicAISchematicGenerator(BaseSchematicGenerator[T]):
         response = await self._client.messages.create(
             messages=[{"role": "user", "content": prompt}],
             model=self.model_name,
-            max_tokens=2048,
+            max_tokens=4096,
             **anthropic_api_arguments,
         )
         t_end = time.time()
