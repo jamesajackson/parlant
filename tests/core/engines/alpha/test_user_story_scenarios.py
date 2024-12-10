@@ -25,6 +25,8 @@ load_steps(
     "sessions",
     "terms",
     "tools",
+    "customers",
+    "tags",
 )
 
 scenarios(
