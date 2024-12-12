@@ -16,106 +16,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import (
-    Any,
-    Callable,
     Generic,
-    Literal,
-    Mapping,
-    NewType,
     Optional,
     Sequence,
     TypeVar,
     TypedDict,
-    Union,
-    cast,
-    get_type_hints,
 )
 
+from parlant.core.persistence.common import ObjectId, Where
 from parlant.core.common import Version
-
-
-ObjectId = NewType("ObjectId", str)
-
-
-# Metadata Query Grammar
-LiteralValue = Union[str, int, float, bool]
-
-FieldName = str
-
-WhereOperator = TypedDict(
-    "WhereOperator",
-    {
-        "$gt": LiteralValue,
-        "$gte": LiteralValue,
-        "$lt": LiteralValue,
-        "$lte": LiteralValue,
-        "$ne": LiteralValue,
-        "$eq": LiteralValue,
-    },
-    total=False,
-)
-
-WhereExpression = dict[FieldName, WhereOperator]
-
-LogicalOperator = TypedDict(
-    "LogicalOperator",
-    {
-        "$and": list[Union[WhereExpression, "LogicalOperator"]],
-        "$or": list[Union[WhereExpression, "LogicalOperator"]],
-    },
-    total=False,
-)
-
-Where = Union[WhereExpression, LogicalOperator]
-
-
-def _evaluate_filter(
-    operator: str,
-    field_value: LiteralValue,
-    filter_value: LiteralValue,
-) -> bool:
-    tests: dict[str, Callable[[Any, Any], bool]] = {
-        "$eq": lambda field_value, filter_value: field_value == filter_value,
-        "$ne": lambda field_value, filter_value: field_value != filter_value,
-        "$gt": lambda field_value, filter_value: field_value > filter_value,
-        "$gte": lambda field_value, filter_value: field_value >= filter_value,
-        "$lt": lambda field_value, filter_value: field_value < filter_value,
-        "$lte": lambda field_value, filter_value: field_value <= filter_value,
-    }
-
-    return tests[operator](field_value, filter_value)
-
-
-def matches_filters(
-    where: Where,
-    candidate: Mapping[str, Any],
-) -> bool:
-    if not where:
-        return True
-
-    if next(iter(where.keys())) in ("$and", "$or"):
-        op = cast(LogicalOperator, where)
-        for operator in op:
-            operands: list[Union[WhereExpression, LogicalOperator]] = op[
-                cast(Literal["$and", "$or"], operator)
-            ]
-            if operator == "$and":
-                if not all(matches_filters(sub_filter, candidate) for sub_filter in operands):
-                    return False
-            elif operator == "$or":
-                if not any(matches_filters(sub_filter, candidate) for sub_filter in operands):
-                    return False
-
-    else:
-        field_filters = cast(WhereExpression, where)
-        for field_name, field_filter in field_filters.items():
-            for operator, filter_value in field_filter.items():
-                if not _evaluate_filter(
-                    operator, candidate[field_name], cast(LiteralValue, filter_value)
-                ):
-                    return False
-
-    return True
 
 
 class BaseDocument(TypedDict, total=False):
@@ -126,11 +35,24 @@ class BaseDocument(TypedDict, total=False):
 TDocument = TypeVar("TDocument", bound=BaseDocument)
 
 
-def ensure_is_total(document: Mapping[str, Any], schema: type[Mapping[str, Any]]) -> None:
-    type_hints = get_type_hints(schema)
+@dataclass(frozen=True)
+class InsertResult:
+    acknowledged: bool
 
-    if list(document.keys()) != list(type_hints):
-        raise TypeError(f"Provided TypedDict {schema.__qualname__} is missing required keys")
+
+@dataclass(frozen=True)
+class UpdateResult(Generic[TDocument]):
+    acknowledged: bool
+    matched_count: int
+    modified_count: int
+    updated_document: Optional[TDocument]
+
+
+@dataclass(frozen=True)
+class DeleteResult(Generic[TDocument]):
+    acknowledged: bool
+    deleted_count: int
+    deleted_document: Optional[TDocument]
 
 
 class DocumentDatabase(ABC):
@@ -175,26 +97,6 @@ class DocumentDatabase(ABC):
         Deletes a collection by its name.
         """
         ...
-
-
-@dataclass(frozen=True)
-class InsertResult:
-    acknowledged: bool
-
-
-@dataclass(frozen=True)
-class UpdateResult(Generic[TDocument]):
-    acknowledged: bool
-    matched_count: int
-    modified_count: int
-    updated_document: Optional[TDocument]
-
-
-@dataclass(frozen=True)
-class DeleteResult(Generic[TDocument]):
-    acknowledged: bool
-    deleted_count: int
-    deleted_document: Optional[TDocument]
 
 
 class DocumentCollection(ABC, Generic[TDocument]):
