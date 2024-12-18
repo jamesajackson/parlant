@@ -16,106 +16,15 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import (
-    Any,
-    Callable,
     Generic,
-    Literal,
-    Mapping,
-    NewType,
     Optional,
     Sequence,
     TypeVar,
     TypedDict,
-    Union,
-    cast,
-    get_type_hints,
 )
 
+from parlant.core.persistence.common import ObjectId, Where
 from parlant.core.common import Version
-
-
-ObjectId = NewType("ObjectId", str)
-
-
-# Metadata Query Grammar
-LiteralValue = Union[str, int, float, bool]
-
-FieldName = str
-
-WhereOperator = TypedDict(
-    "WhereOperator",
-    {
-        "$gt": LiteralValue,
-        "$gte": LiteralValue,
-        "$lt": LiteralValue,
-        "$lte": LiteralValue,
-        "$ne": LiteralValue,
-        "$eq": LiteralValue,
-    },
-    total=False,
-)
-
-WhereExpression = dict[FieldName, WhereOperator]
-
-LogicalOperator = TypedDict(
-    "LogicalOperator",
-    {
-        "$and": list[Union[WhereExpression, "LogicalOperator"]],
-        "$or": list[Union[WhereExpression, "LogicalOperator"]],
-    },
-    total=False,
-)
-
-Where = Union[WhereExpression, LogicalOperator]
-
-
-def _evaluate_filter(
-    operator: str,
-    field_value: LiteralValue,
-    filter_value: LiteralValue,
-) -> bool:
-    tests: dict[str, Callable[[Any, Any], bool]] = {
-        "$eq": lambda field_value, filter_value: field_value == filter_value,
-        "$ne": lambda field_value, filter_value: field_value != filter_value,
-        "$gt": lambda field_value, filter_value: field_value > filter_value,
-        "$gte": lambda field_value, filter_value: field_value >= filter_value,
-        "$lt": lambda field_value, filter_value: field_value < filter_value,
-        "$lte": lambda field_value, filter_value: field_value <= filter_value,
-    }
-
-    return tests[operator](field_value, filter_value)
-
-
-def matches_filters(
-    where: Where,
-    candidate: Mapping[str, Any],
-) -> bool:
-    if not where:
-        return True
-
-    if next(iter(where.keys())) in ("$and", "$or"):
-        op = cast(LogicalOperator, where)
-        for operator in op:
-            operands: list[Union[WhereExpression, LogicalOperator]] = op[
-                cast(Literal["$and", "$or"], operator)
-            ]
-            if operator == "$and":
-                if not all(matches_filters(sub_filter, candidate) for sub_filter in operands):
-                    return False
-            elif operator == "$or":
-                if not any(matches_filters(sub_filter, candidate) for sub_filter in operands):
-                    return False
-
-    else:
-        field_filters = cast(WhereExpression, where)
-        for field_name, field_filter in field_filters.items():
-            for operator, filter_value in field_filter.items():
-                if not _evaluate_filter(
-                    operator, candidate[field_name], cast(LiteralValue, filter_value)
-                ):
-                    return False
-
-    return True
 
 
 class BaseDocument(TypedDict, total=False):
@@ -124,57 +33,6 @@ class BaseDocument(TypedDict, total=False):
 
 
 TDocument = TypeVar("TDocument", bound=BaseDocument)
-
-
-def ensure_is_total(document: Mapping[str, Any], schema: type[Mapping[str, Any]]) -> None:
-    type_hints = get_type_hints(schema)
-
-    if list(document.keys()) != list(type_hints):
-        raise TypeError(f"Provided TypedDict {schema.__qualname__} is missing required keys")
-
-
-class DocumentDatabase(ABC):
-    @abstractmethod
-    def create_collection(
-        self,
-        name: str,
-        schema: type[TDocument],
-    ) -> DocumentCollection[TDocument]:
-        """
-        Creates a new collection with the given name and returns the collection.
-        """
-        ...
-
-    @abstractmethod
-    def get_collection(
-        self,
-        name: str,
-    ) -> DocumentCollection[TDocument]:
-        """
-        Retrieves an existing collection by its name.
-        """
-        ...
-
-    @abstractmethod
-    def get_or_create_collection(
-        self,
-        name: str,
-        schema: type[TDocument],
-    ) -> DocumentCollection[TDocument]:
-        """
-        Retrieves an existing collection by its name or creates a new one if it does not exist.
-        """
-        ...
-
-    @abstractmethod
-    def delete_collection(
-        self,
-        name: str,
-    ) -> None:
-        """
-        Deletes a collection by its name.
-        """
-        ...
 
 
 @dataclass(frozen=True)
@@ -195,6 +53,50 @@ class DeleteResult(Generic[TDocument]):
     acknowledged: bool
     deleted_count: int
     deleted_document: Optional[TDocument]
+
+
+class DocumentDatabase(ABC):
+    @abstractmethod
+    async def create_collection(
+        self,
+        name: str,
+        schema: type[TDocument],
+    ) -> DocumentCollection[TDocument]:
+        """
+        Creates a new collection with the given name and returns the collection.
+        """
+        ...
+
+    @abstractmethod
+    async def get_collection(
+        self,
+        name: str,
+    ) -> DocumentCollection[TDocument]:
+        """
+        Retrieves an existing collection by its name.
+        """
+        ...
+
+    @abstractmethod
+    async def get_or_create_collection(
+        self,
+        name: str,
+        schema: type[TDocument],
+    ) -> DocumentCollection[TDocument]:
+        """
+        Retrieves an existing collection by its name or creates a new one if it does not exist.
+        """
+        ...
+
+    @abstractmethod
+    async def delete_collection(
+        self,
+        name: str,
+    ) -> None:
+        """
+        Deletes a collection by its name.
+        """
+        ...
 
 
 class DocumentCollection(ABC, Generic[TDocument]):
