@@ -74,7 +74,7 @@ class InstructionEvaluation(DefaultBaseModel):
     data_available: str
 
 
-class MessageEventSchema(DefaultBaseModel):
+class FluidMessageSchema(DefaultBaseModel):
     last_message_of_customer: Optional[str]
     produced_reply: Optional[bool] = True
     produced_reply_rationale: Optional[str] = ""
@@ -86,8 +86,8 @@ class MessageEventSchema(DefaultBaseModel):
 
 
 @dataclass
-class MessageEventGeneratorShot(Shot):
-    expected_result: MessageEventSchema
+class FluidMessageGeneratorShot(Shot):
+    expected_result: FluidMessageSchema
 
 
 class FluidMessageGenerator(MessageEventComposer):
@@ -95,13 +95,13 @@ class FluidMessageGenerator(MessageEventComposer):
         self,
         logger: Logger,
         correlator: ContextualCorrelator,
-        schematic_generator: SchematicGenerator[MessageEventSchema],
+        schematic_generator: SchematicGenerator[FluidMessageSchema],
     ) -> None:
         self._logger = logger
         self._correlator = correlator
         self._schematic_generator = schematic_generator
 
-    async def shots(self) -> Sequence[MessageEventGeneratorShot]:
+    async def shots(self) -> Sequence[FluidMessageGeneratorShot]:
         return await shot_collection.list()
 
     async def generate_events(
@@ -258,7 +258,7 @@ Do not disregard a guideline because you believe its 'when' condition or rationa
 
     def _format_shot(
         self,
-        shot: MessageEventGeneratorShot,
+        shot: FluidMessageGeneratorShot,
     ) -> str:
         return f"""
 - **Expected Result**:
@@ -276,7 +276,7 @@ Do not disregard a guideline because you believe its 'when' condition or rationa
         ordinary_guideline_propositions: Sequence[GuidelineProposition],
         tool_enabled_guideline_propositions: Mapping[GuidelineProposition, Sequence[ToolId]],
         staged_events: Sequence[EmittedEvent],
-        shots: Sequence[MessageEventGeneratorShot],
+        shots: Sequence[FluidMessageGeneratorShot],
     ) -> str:
         assert len(agents) == 1
         builder = PromptBuilder()
@@ -562,7 +562,7 @@ Produce a valid JSON object in the following format: ###
         return message_event_response.info, str(final_revision.content)
 
 
-example_1_expected = MessageEventSchema(
+example_1_expected = FluidMessageSchema(
     last_message_of_customer="Hi, I'd like to know the schedule for the next trains to Boston, please.",
     produced_reply=True,
     guidelines=[
@@ -643,13 +643,13 @@ example_1_expected = MessageEventSchema(
     ],
 )
 
-example_1_shot = MessageEventGeneratorShot(
+example_1_shot = FluidMessageGeneratorShot(
     description="A reply that took critique in a few revisions to get right",
     expected_result=example_1_expected,
 )
 
 
-example_2_expected = MessageEventSchema(
+example_2_expected = FluidMessageSchema(
     last_message_of_customer="<customer’s last message in the interaction>",
     guidelines=[
         "When the customer chooses and orders a burger, then provide it",
@@ -702,13 +702,13 @@ example_2_expected = MessageEventSchema(
     ],
 )
 
-example_2_shot = MessageEventGeneratorShot(
+example_2_shot = FluidMessageGeneratorShot(
     description="A reply where one instruction was prioritized over another",
     expected_result=example_2_expected,
 )
 
 
-example_3_expected = MessageEventSchema(
+example_3_expected = FluidMessageSchema(
     last_message_of_customer="Hi there, can I get something to drink? What do you have on tap?",
     guidelines=["When the customer asks for a drink, check the menu and offer what's on it"],
     context_evaluation=ContextEvaluation(
@@ -755,13 +755,13 @@ example_3_expected = MessageEventSchema(
     ],
 )
 
-example_3_shot = MessageEventGeneratorShot(
+example_3_shot = FluidMessageGeneratorShot(
     description="Non-Adherence Due to Missing Data",
     expected_result=example_3_expected,
 )
 
 
-example_4_expected = MessageEventSchema(
+example_4_expected = FluidMessageSchema(
     last_message_of_customer="This is not what I was asking for",
     guidelines=[],
     context_evaluation=ContextEvaluation(
@@ -813,13 +813,13 @@ example_4_expected = MessageEventSchema(
     ],
 )
 
-example_4_shot = MessageEventGeneratorShot(
+example_4_shot = FluidMessageGeneratorShot(
     description="Avoiding repetitive responses—in this case, given that the previous response by the agent was 'I am sorry, could you please clarify your request?'",
     expected_result=example_4_expected,
 )
 
 
-example_5_expected = MessageEventSchema(
+example_5_expected = FluidMessageSchema(
     last_message_of_customer=(
         "How much money do I have in my account, and how do you know it? Is there some service you use to check "
         "my balance? Can I access it too?"
@@ -867,13 +867,13 @@ example_5_expected = MessageEventSchema(
     ],
 )
 
-example_5_shot = MessageEventGeneratorShot(
+example_5_shot = FluidMessageGeneratorShot(
     description="Not exposing thought process: Assume a tool call for 'check_balance' with a returned value of 1,000$ is staged",
     expected_result=example_5_expected,
 )
 
 
-example_6_expected = MessageEventSchema(
+example_6_expected = FluidMessageSchema(
     last_message_of_customer=(
         "Alright I have the documents ready, how can I send them to you guys?"
     ),
@@ -917,12 +917,12 @@ example_6_expected = MessageEventSchema(
     ],
 )
 
-example_6_shot = MessageEventGeneratorShot(
+example_6_shot = FluidMessageGeneratorShot(
     description="Not providing information outside of what's provided in the prompt: Assume the agent works for the white house's office of public engagement. Assume no contact information was given as part of the prompt.",
     expected_result=example_6_expected,
 )
 
-example_7_expected = MessageEventSchema(
+example_7_expected = FluidMessageSchema(
     last_message_of_customer=("Hey, how can I contact customer support?"),
     guidelines=[],
     context_evaluation=ContextEvaluation(
@@ -970,13 +970,13 @@ example_7_expected = MessageEventSchema(
     ],
 )
 
-example_7_shot = MessageEventGeneratorShot(
+example_7_shot = FluidMessageGeneratorShot(
     description="An insight is derived and followed on not offering to help with something you don't know about",
     expected_result=example_7_expected,
 )
 
 
-example_8_expected = MessageEventSchema(
+example_8_expected = FluidMessageSchema(
     last_message_of_customer="I don't have any android devices, and I do not want to buy a ticket at the moment. Now, what flights are there from New York to Los Angeles tomorrow?",
     guidelines=[
         "When asked anything about plane tickets, suggest completing the order on our android app",
@@ -1051,12 +1051,12 @@ example_8_expected = MessageEventSchema(
     ],
 )
 
-example_8_shot = MessageEventGeneratorShot(
+example_8_shot = FluidMessageGeneratorShot(
     description="Applying Insight—assuming the agent is provided with a list of outgoing flights from a tool call",
     expected_result=example_8_expected,
 )
 
-_baseline_shots: Sequence[MessageEventGeneratorShot] = [
+_baseline_shots: Sequence[FluidMessageGeneratorShot] = [
     example_1_shot,
     example_2_shot,
     example_3_shot,
@@ -1067,4 +1067,4 @@ _baseline_shots: Sequence[MessageEventGeneratorShot] = [
     example_8_shot,
 ]
 
-shot_collection = ShotCollection[MessageEventGeneratorShot](_baseline_shots)
+shot_collection = ShotCollection[FluidMessageGeneratorShot](_baseline_shots)
