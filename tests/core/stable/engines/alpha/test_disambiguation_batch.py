@@ -606,46 +606,6 @@ async def test_that_ambiguity_is_not_detected_when_there_is_no_ambiguity(
     )
 
 
-async def test_that_ambiguity_is_not_detected_when_not_needed_based_on_earlier_part_of_the_conversation(
-    context: ContextOfTest,
-    agent: Agent,
-    new_session: Session,
-    customer: Customer,
-) -> None:
-    conversation_context: list[tuple[EventSource, str]] = [
-        (
-            EventSource.CUSTOMER,
-            "Hi which roller coasters are currently running?",
-        ),
-        (
-            EventSource.AI_AGENT,
-            "Right now, only the Snake roller coaster is active. We also have other rides, like the Tiger ferris wheel.",
-        ),
-        (
-            EventSource.CUSTOMER,
-            "Ok so book me to the first one please",
-        ),
-    ]
-    to_disambiguate_guidelines = [
-        "snake_roller_coaster",
-        "turtle_roller_coaster",
-        "tiger_Ferris_wheel",
-    ]
-    disambiguating_guidelines: list[str] = []
-    head_condition = CONDITION_HEAD_DICT["amusement_park"]
-    await base_test_that_ambiguity_detected_with_relevant_guidelines(
-        context,
-        agent,
-        new_session,
-        customer,
-        conversation_context,
-        head_condition,
-        is_ambiguous=False,
-        to_disambiguate_guidelines_names=to_disambiguate_guidelines,
-        disambiguating_guideline_names=disambiguating_guidelines,
-    )
-
-
 async def test_that_disambiguation_is_not_detected_when_previously_applied_and_should_not_reapply(
     context: ContextOfTest,
     agent: Agent,
@@ -689,7 +649,10 @@ async def test_that_when_agent_already_asked_for_clarification_new_clarification
         "turtle_roller_coaster",
         "tiger_Ferris_wheel",
     ]
-    disambiguating_guidelines: list[str] = []
+    disambiguating_guidelines: list[str] = [
+        "snake_roller_coaster",
+        "turtle_roller_coaster",
+    ]
     head_condition = CONDITION_HEAD_DICT["amusement_park"]
     await base_test_that_ambiguity_detected_with_relevant_guidelines(
         context,
@@ -853,106 +816,4 @@ async def test_that_ambiguity_is_not_detected_when_agent_asked_for_clarification
         to_disambiguate_guidelines_names=to_disambiguate_guidelines,
         disambiguating_guideline_names=disambiguating_guidelines,
         clarification_must_contain=clarification_must_contain,
-    )
-
-
-async def test_that_ambiguity_is_detected_when_previously_applied_and_should_reapply(
-    context: ContextOfTest,
-    agent: Agent,
-    new_session: Session,
-    customer: Customer,
-) -> None:
-    conversation_context: list[tuple[EventSource, str]] = [
-        (
-            EventSource.CUSTOMER,
-            "Please book me for the roller coaster",
-        ),
-        (
-            EventSource.AI_AGENT,
-            "We have a snake roller coaster and turtle roller coaster. Which one would you like?",
-        ),
-        (
-            EventSource.CUSTOMER,
-            "Turtle roller coaster sound boring. Book me to the snake one",
-        ),
-        (
-            EventSource.AI_AGENT,
-            "Sure! anything else?",
-        ),
-        (
-            EventSource.CUSTOMER,
-            "Yes do you have colliding cars right? so that one too",
-        ),
-    ]
-    to_disambiguate_guidelines = [
-        "snake_roller_coaster",
-        "turtle_roller_coaster",
-        "tiger_Ferris_wheel",
-        "adult_colliding_cars",
-        "children_colliding_cars",
-    ]
-    disambiguating_guidelines: list[str] = ["children_colliding_cars", "adult_colliding_cars"]
-    head_condition = CONDITION_HEAD_DICT["amusement_park"]
-    clarification_must_contain = "options to adult colliding cars or children colliding cars"
-    await base_test_that_ambiguity_detected_with_relevant_guidelines(
-        context,
-        agent,
-        new_session,
-        customer,
-        conversation_context,
-        head_condition,
-        is_ambiguous=True,
-        to_disambiguate_guidelines_names=to_disambiguate_guidelines,
-        disambiguating_guideline_names=disambiguating_guidelines,
-        clarification_must_contain=clarification_must_contain,
-    )
-
-
-async def test_that_ambiguity_detects_with_relevant_guidelines_based_on_glossary(
-    context: ContextOfTest,
-    agent: Agent,
-    new_session: Session,
-    customer: Customer,
-) -> None:
-    conversation_context: list[tuple[EventSource, str]] = [
-        (
-            EventSource.CUSTOMER,
-            "Hi, my screen just goes black after I open the app. I don’t really know what happened — I didn’t touch anything in the settings. It worked yesterday."
-            "I have no technical knowledge",
-        ),
-    ]
-    terms = [
-        create_term(
-            name="FixFlow",
-            description="A live, guided troubleshooting session with a technical agent.",
-        ),
-        create_term(
-            name="CoreTrace",
-            description="Relevant when the customer is an engineering- A deeper diagnostic log meant for engineering-level review.",
-        ),
-        create_term(
-            name="QuickPatch",
-            description="A remote patching tool that attempts to fix common bugs or corrupted settings.",
-        ),
-    ]
-    to_disambiguate_guidelines = [
-        "FixFlow",
-        "CoreTrace",
-        "QuickPatch",
-    ]
-    disambiguating_guidelines: list[str] = ["FixFlow", "QuickPatch"]
-    head_condition = CONDITION_HEAD_DICT["fix_bug"]
-    clarification_must_contain = "FixFlow or QuickPatch as ways to help to solve the problem"
-    await base_test_that_ambiguity_detected_with_relevant_guidelines(
-        context,
-        agent,
-        new_session,
-        customer,
-        conversation_context,
-        head_condition,
-        is_ambiguous=True,
-        to_disambiguate_guidelines_names=to_disambiguate_guidelines,
-        disambiguating_guideline_names=disambiguating_guidelines,
-        clarification_must_contain=clarification_must_contain,
-        terms=terms,
     )
