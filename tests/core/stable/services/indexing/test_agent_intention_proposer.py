@@ -20,6 +20,7 @@ from lagom import Container
 from pytest import fixture
 
 from parlant.core.agents import Agent
+from parlant.core.capabilities import Capability, CapabilityId
 from parlant.core.common import JSONSerializable, generate_id
 from parlant.core.customers import Customer
 from parlant.core.engines.alpha.guideline_matching.generic.response_analysis_batch import (
@@ -63,6 +64,14 @@ GUIDELINES_DICT = {
         "condition": "You explain international transaction fees or card usage policies",
         "action": "Be clear about potential fees and offer tips to avoid them",
     },
+    "reset_password_offer": {
+        "condition": "You offer a password reset option",
+        "action": "Ensure that the instruction email is sent in the customer's native language",
+    },
+    "multiple_capabilities": {
+        "condition": "The agent discusses multiple capabilities in a single message",
+        "action": "do not offer more than 3 capabilities in a single message",
+    },
 }
 
 
@@ -93,6 +102,7 @@ def match_guidelines(
     customer: Customer,
     session_id: SessionId,
     interaction_history: Sequence[Event],
+    capabilities: Sequence[Capability] = [],
 ) -> Sequence[GuidelineMatch]:
     session = context.sync_await(context.container[SessionStore].read_session(session_id))
 
@@ -104,7 +114,7 @@ def match_guidelines(
             context_variables=[],
             interaction_history=interaction_history,
             terms=[],
-            capabilities=[],
+            capabilities=capabilities,
             staged_events=[],
             guidelines=context.guidelines,
         )
@@ -251,6 +261,7 @@ def base_test_that_correct_guidelines_are_matched(
     relevant_guideline_names: list[str],
     previously_applied_guidelines_names: list[str] = [],
     previously_matched_guidelines_names: list[str] = [],
+    capabilities: list[Capability] = [],
 ) -> None:
     interaction_history = [
         create_event_message(
@@ -299,6 +310,7 @@ def base_test_that_correct_guidelines_are_matched(
         customer=customer,
         session_id=session_id,
         interaction_history=interaction_history,
+        capabilities=capabilities,
     )
 
     matched_guidelines = [p.guideline for p in guideline_matches]
@@ -483,4 +495,41 @@ def test_that_guideline_with_agent_intention_that_was_matched_is_rewritten_and_m
         relevant_guideline_names,
         previously_applied_guidelines_names=[],
         previously_matched_guidelines_names=previously_matched_guidelines_names,
+    )
+
+
+def test_that_agent_intention_guideline_is_matched_based_on_capabilities_1(
+    context: ContextOfTest,
+    agent: Agent,
+    new_session: Session,
+    customer: Customer,
+) -> None:
+    capabilities = [
+        Capability(
+            id=CapabilityId("cap_123"),
+            creation_utc=datetime.now(timezone.utc),
+            title="Reset Password",
+            description="The ability to send the customer an email with a link to reset their password. The password can only be reset via this link",
+            queries=["reset password", "password"],
+            tags=[],
+        )
+    ]
+    conversation_context: list[tuple[EventSource, str]] = [
+        (
+            EventSource.CUSTOMER,
+            "I can't remember the password to my account",
+        ),
+    ]
+    conversation_guideline_names: list[str] = ["multiple_capabilities", "reset_password_offer"]
+    relevant_guideline_names: list[str] = ["reset_password_offer"]
+    base_test_that_correct_guidelines_are_matched(
+        context,
+        agent,
+        customer,
+        new_session.id,
+        conversation_context,
+        conversation_guideline_names,
+        relevant_guideline_names,
+        capabilities=capabilities,
+        previously_applied_guidelines_names=[],
     )
