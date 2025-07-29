@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# TODO change few shots to not rely on journeys
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -19,6 +21,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
+from random import shuffle
 import re
 import jinja2
 import jinja2.meta
@@ -43,12 +46,14 @@ from parlant.core.engines.alpha.message_event_composer import (
     MessageEventComposition,
 )
 from parlant.core.engines.alpha.message_generator import MessageGenerator
+from parlant.core.engines.alpha.optimization_policy import OptimizationPolicy
 from parlant.core.engines.alpha.perceived_performance_policy import PerceivedPerformancePolicy
 from parlant.core.engines.alpha.tool_calling.tool_caller import ToolInsights
 from parlant.core.entity_cq import EntityQueries
 from parlant.core.guidelines import GuidelineId
 from parlant.core.journeys import Journey
-from parlant.core.utterances import Utterance, UtteranceId, UtteranceStore
+from parlant.core.tags import Tag
+from parlant.core.canned_responses import CannedResponse, CannedResponseId, CannedResponseStore
 from parlant.core.nlp.generation import SchematicGenerator
 from parlant.core.nlp.generation_info import GenerationInfo
 from parlant.core.engines.alpha.guideline_matching.guideline_match import GuidelineMatch
@@ -69,55 +74,54 @@ from parlant.core.loggers import Logger
 from parlant.core.shots import Shot, ShotCollection
 from parlant.core.tools import ToolId
 
-DEFAULT_NO_MATCH_UTTERANCE = "Not sure I understand. Could you please say that another way?"
+DEFAULT_NO_MATCH_CAN_REP = "Not sure I understand. Could you please say that another way?"
 
 
-class UtteranceDraftSchema(DefaultBaseModel):
+class CannedResponseDraftSchema(DefaultBaseModel):
     last_message_of_user: Optional[str]
     guidelines: list[str]
-    journey_state: Optional[str] = None
     insights: Optional[list[str]] = None
     response_preamble_that_was_already_sent: Optional[str] = None
     response_body: Optional[str] = None
 
 
-class UtteranceSelectionSchema(DefaultBaseModel):
+class CannedResponseSelectionSchema(DefaultBaseModel):
     tldr: Optional[str] = None
     chosen_template_id: Optional[str] = None
     match_quality: Optional[str] = None
 
 
-class UtteranceFluidPreambleSchema(DefaultBaseModel):
+class CannedResponsePreambleSchema(DefaultBaseModel):
     preamble: str
 
 
-class UtteranceRevisionSchema(DefaultBaseModel):
-    revised_utterance: str
+class CannedResponseRevisionSchema(DefaultBaseModel):
+    revised_canned_response: str
 
 
 @dataclass
-class UtteranceSelectorDraftShot(Shot):
+class CannedResponseGeneratorDraftShot(Shot):
     composition_modes: list[CompositionMode]
-    expected_result: UtteranceDraftSchema
+    expected_result: CannedResponseDraftSchema
 
 
 @dataclass(frozen=True)
-class _UtteranceSelectionResult:
+class _CannedResponseSelectionResult:
     @staticmethod
-    def no_match(draft: Optional[str] = None) -> _UtteranceSelectionResult:
-        return _UtteranceSelectionResult(
-            message=DEFAULT_NO_MATCH_UTTERANCE,
+    def no_match(draft: Optional[str] = None) -> _CannedResponseSelectionResult:
+        return _CannedResponseSelectionResult(
+            message=DEFAULT_NO_MATCH_CAN_REP,
             draft=draft or "N/A",
-            utterances=[],
+            responses=[],
         )
 
     message: str
     draft: str
-    utterances: list[tuple[UtteranceId, str]]
+    responses: list[tuple[CannedResponseId, str]]
 
 
 @dataclass
-class UtteranceContext:
+class CannedResponseContext:
     event_emitter: EventEmitter
     agent: Agent
     customer: Customer
@@ -136,26 +140,26 @@ class UtteranceContext:
         return [*self.ordinary_guideline_matches, *self.tool_enabled_guideline_matches.keys()]
 
 
-class UtteranceFieldExtractionMethod(ABC):
+class CannedResponseFieldExtractionMethod(ABC):
     @abstractmethod
     async def extract(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> tuple[bool, JSONSerializable]: ...
 
 
-class StandardFieldExtraction(UtteranceFieldExtractionMethod):
+class StandardFieldExtraction(CannedResponseFieldExtractionMethod):
     def __init__(self, logger: Logger) -> None:
         self._logger = logger
 
     @override
     async def extract(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> tuple[bool, JSONSerializable]:
         if field_name != "std":
             return False, None
@@ -187,13 +191,13 @@ class StandardFieldExtraction(UtteranceFieldExtractionMethod):
         }
 
 
-class ToolBasedFieldExtraction(UtteranceFieldExtractionMethod):
+class ToolBasedFieldExtraction(CannedResponseFieldExtractionMethod):
     @override
     async def extract(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> tuple[bool, JSONSerializable]:
         tool_calls_in_order_of_importance: list[ToolCall] = []
 
@@ -212,22 +216,22 @@ class ToolBasedFieldExtraction(UtteranceFieldExtractionMethod):
         )
 
         for tool_call in tool_calls_in_order_of_importance:
-            if value := tool_call["result"]["utterance_fields"].get(field_name, None):
+            if value := tool_call["result"]["canned_response_fields"].get(field_name, None):
                 return True, value
 
         return False, None
 
 
-class UtteranceFieldExtractionSchema(DefaultBaseModel):
+class CannedResponseFieldExtractionSchema(DefaultBaseModel):
     field_name: Optional[str] = None
     field_value: Optional[str] = None
 
 
-class GenerativeFieldExtraction(UtteranceFieldExtractionMethod):
+class GenerativeFieldExtraction(CannedResponseFieldExtractionMethod):
     def __init__(
         self,
         logger: Logger,
-        generator: SchematicGenerator[UtteranceFieldExtractionSchema],
+        generator: SchematicGenerator[CannedResponseFieldExtractionSchema],
     ) -> None:
         self._logger = logger
         self._generator = generator
@@ -235,21 +239,21 @@ class GenerativeFieldExtraction(UtteranceFieldExtractionMethod):
     @override
     async def extract(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> tuple[bool, JSONSerializable]:
         if field_name != "generative":
             return False, None
 
-        generative_fields = set(re.findall(r"\{\{(generative\.[a-zA-Z0-9_]+)\}\}", utterance))
+        generative_fields = set(re.findall(r"\{\{(generative\.[a-zA-Z0-9_]+)\}\}", canned_response))
 
         if not generative_fields:
             return False, None
 
         tasks = {
             field[len("generative.") :]: asyncio.create_task(
-                self._generate_field(utterance, field, context)
+                self._generate_field(canned_response, field, context)
             )
             for field in generative_fields
         }
@@ -265,9 +269,9 @@ class GenerativeFieldExtraction(UtteranceFieldExtractionMethod):
 
     async def _generate_field(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> Optional[str]:
         def _get_field_extraction_guidelines_text(
             all_matches: Sequence[GuidelineMatch],
@@ -276,7 +280,15 @@ class GenerativeFieldExtraction(UtteranceFieldExtractionMethod):
             guidelines_texts = []
             for i, p in enumerate(all_matches, start=1):
                 if p.guideline.content.action:
-                    guideline = f"Guideline #{i}) When {guideline_representations[p.guideline.id].condition}, then {guideline_representations[p.guideline.id].action}"
+                    internal_representation = guideline_representations[p.guideline.id]
+
+                    if internal_representation.condition:
+                        guideline = f"Guideline #{i}) When {guideline_representations[p.guideline.id].condition}, then {guideline_representations[p.guideline.id].action}"
+                    else:
+                        guideline = (
+                            f"Guideline #{i}) {guideline_representations[p.guideline.id].action}"
+                        )
+
                     guideline += f"\n    [Priority (1-10): {p.score}; Rationale: {p.rationale}]"
                     guidelines_texts.append(guideline)
             return "\n".join(guidelines_texts)
@@ -284,14 +296,13 @@ class GenerativeFieldExtraction(UtteranceFieldExtractionMethod):
         builder = PromptBuilder()
 
         builder.add_section(
-            "utterance-generative-field-extraction-instructions",
+            "canned-response-generative-field-extraction-instructions",
             "Your only job is to extract a particular value in the most suitable way from the following context.",
         )
 
         builder.add_agent_identity(context.agent)
         builder.add_customer_identity(context.customer)
         builder.add_context_variables(context.context_variables)
-        builder.add_journeys(context.journeys)
 
         all_guideline_matches = list(
             chain(context.ordinary_guideline_matches, context.tool_enabled_guideline_matches)
@@ -320,58 +331,68 @@ The guidelines are not necessarily intended to aid your current task of field ge
         builder.add_staged_events(context.staged_events)
 
         builder.add_section(
-            "utterance-generative-field-extraction-field-name",
+            "canned-response-generative-field-extraction-field-name",
             """\
-We're now working on rendering an utterance template as a reply to the user.
+We're now working on rendering a canned response template as a reply to the user.
 
-The utterance template we're rendering is this: ###
-{utterance}
+The canned response template we're rendering is this: ###
+{canned_response}
 ###
 
-We're rendering one field at a time out of this utterance.
-Your job now is to take all of the context above and extract out of it the value for the field '{field_name}' within the utterance template.
+We're rendering one field at a time out of this canned response.
+Your job now is to take all of the context above and extract out of it the value for the field '{field_name}' within the canned response template.
 
-Output a JSON object containing the extracted field such that it neatly renders (substituting the field variable) into the utterance template.
+Output a JSON object containing the extracted field such that it neatly renders (substituting the field variable) into the canned response template.
 
 When applicable, if the field is substituted by a list or dict, consider rendering the value in Markdown format.
 
 A few examples:
 ---------------
-1) Utterance is "Hello {{{{generative.name}}}}, how may I help you today?"
+1) Canned response is "Hello {{{{generative.name}}}}, how may I help you today?"
 Example return value: ###
 {{ "field_name": "name", "field_value": "John" }}
 ###
 
-2) Utterance is "Hello {{{{generative.names}}}}, how may I help you today?"
+2) Canned response is "Hello {{{{generative.names}}}}, how may I help you today?"
 Example return value: ###
 {{ "field_name": "names", "field_value": "John and Katie" }}
 ###
 
-3) Utterance is "Next flights are {{{{generative.flight_list}}}}
+3) Canned response is "Next flights are {{{{generative.flight_list}}}}
 Example return value: ###
 {{ "field_name": "flight_list", "field_value": "- <FLIGHT_1>\\n- <FLIGHT_2>\\n" }}
 ###
+
+4) Canned response is "It seems that {{{{generative.customer_issue}}}} might be caused by a different issue."
+Example return value: ###
+{{ "field_name": "customer_issue", "field_value": "the red light you're seeing" }}
+###
+
+5) Canned response is "I could suggest {{{{generative.way_to_help}}}} as a potential solution."
+Example return value: ###
+{{ "field_name": "way_to_help", "field_value": "that you restart your router" }}
+###
 """,
-            props={"utterance": utterance, "field_name": field_name},
+            props={"canned_response": canned_response, "field_name": field_name},
         )
 
         result = await self._generator.generate(builder)
 
-        self._logger.debug(
-            f"Utterance GenerativeFieldExtraction Completion:\n{result.content.model_dump_json(indent=2)}"
+        self._logger.trace(
+            f"Canned response GenerativeFieldExtraction Completion:\n{result.content.model_dump_json(indent=2)}"
         )
 
         return result.content.field_value
 
 
-class UtteranceFieldExtractor(ABC):
+class CannedResponseFieldExtractor(ABC):
     def __init__(
         self,
         standard: StandardFieldExtraction,
         tool_based: ToolBasedFieldExtraction,
         generative: GenerativeFieldExtraction,
     ) -> None:
-        self.methods: list[UtteranceFieldExtractionMethod] = [
+        self.methods: list[CannedResponseFieldExtractionMethod] = [
             standard,
             tool_based,
             generative,
@@ -379,13 +400,13 @@ class UtteranceFieldExtractor(ABC):
 
     async def extract(
         self,
-        utterance: str,
+        canned_response: str,
         field_name: str,
-        context: UtteranceContext,
+        context: CannedResponseContext,
     ) -> tuple[bool, JSONSerializable]:
         for method in self.methods:
             success, extracted_value = await method.extract(
-                utterance,
+                canned_response,
                 field_name,
                 context,
             )
@@ -396,48 +417,45 @@ class UtteranceFieldExtractor(ABC):
         return False, None
 
 
-class FluidUtteranceFallback(Exception):
-    def __init__(self) -> None:
-        pass
-
-
-def _get_utterance_template_fields(template: str) -> set[str]:
+def _get_response_template_fields(template: str) -> set[str]:
     env = jinja2.Environment()
     parse_result = env.parse(template)
     return jinja2.meta.find_undeclared_variables(parse_result)
 
 
-class UtteranceSelector(MessageEventComposer):
+class CannedResponseGenerator(MessageEventComposer):
     def __init__(
         self,
         logger: Logger,
         correlator: ContextualCorrelator,
-        utterance_draft_generator: SchematicGenerator[UtteranceDraftSchema],
-        utterance_selection_generator: SchematicGenerator[UtteranceSelectionSchema],
-        utterance_composition_generator: SchematicGenerator[UtteranceRevisionSchema],
-        utterance_fluid_preamble_generator: SchematicGenerator[UtteranceFluidPreambleSchema],
+        optimization_policy: OptimizationPolicy,
+        canned_response_draft_generator: SchematicGenerator[CannedResponseDraftSchema],
+        canned_response_selection_generator: SchematicGenerator[CannedResponseSelectionSchema],
+        canned_response_composition_generator: SchematicGenerator[CannedResponseRevisionSchema],
+        canned_response_fluid_preamble_generator: SchematicGenerator[CannedResponsePreambleSchema],
         perceived_performance_policy: PerceivedPerformancePolicy,
-        utterance_store: UtteranceStore,
-        field_extractor: UtteranceFieldExtractor,
+        canned_response_store: CannedResponseStore,
+        field_extractor: CannedResponseFieldExtractor,
         message_generator: MessageGenerator,
         entity_queries: EntityQueries,
     ) -> None:
         self._logger = logger
         self._correlator = correlator
-        self._utterance_draft_generator = utterance_draft_generator
-        self._utterance_selection_generator = utterance_selection_generator
-        self._utterance_composition_generator = utterance_composition_generator
-        self._utterance_fluid_preamble_generator = utterance_fluid_preamble_generator
-        self._utterance_store = utterance_store
+        self._optimization_policy = optimization_policy
+        self._canrep_draft_generator = canned_response_draft_generator
+        self._canrep_generation_generator = canned_response_selection_generator
+        self._canrep_composition_generator = canned_response_composition_generator
+        self._canrep_fluid_preamble_generator = canned_response_fluid_preamble_generator
+        self._canned_response_store = canned_response_store
         self._perceived_performance_policy = perceived_performance_policy
         self._field_extractor = field_extractor
         self._message_generator = message_generator
-        self._cached_utterance_fields: dict[UtteranceId, set[str]] = {}
+        self._cached_response_fields: dict[CannedResponseId, set[str]] = {}
         self._entity_queries = entity_queries
 
     async def shots(
         self, composition_mode: CompositionMode
-    ) -> Sequence[UtteranceSelectorDraftShot]:
+    ) -> Sequence[CannedResponseGeneratorDraftShot]:
         shots = await shot_collection.list()
         supported_shots = [s for s in shots if composition_mode in s.composition_modes]
         return supported_shots
@@ -458,11 +476,130 @@ class UtteranceSelector(MessageEventComposer):
         tool_insights: ToolInsights,
         staged_events: Sequence[EmittedEvent],
     ) -> Sequence[MessageEventComposition]:
-        if agent.composition_mode not in [
-            # TODO: Add support for fluid and strict mode (and adjust the tests accordingly)
-            CompositionMode.COMPOSITED_UTTERANCE,
-        ]:
-            return []
+        context = CannedResponseContext(
+            event_emitter=event_emitter,
+            agent=agent,
+            customer=customer,
+            context_variables=context_variables,
+            interaction_history=interaction_history,
+            terms=terms,
+            ordinary_guideline_matches=ordinary_guideline_matches,
+            tool_enabled_guideline_matches=tool_enabled_guideline_matches,
+            journeys=journeys,
+            capabilities=capabilities,
+            tool_insights=tool_insights,
+            staged_events=staged_events,
+        )
+
+        prompt_builder = PromptBuilder(
+            on_build=lambda prompt: self._logger.trace(
+                f"Canned response Preamble Prompt:\n{prompt}"
+            )
+        )
+
+        prompt_builder.add_agent_identity(agent)
+
+        preamble_responses: Sequence[CannedResponse] = []
+        preamble_choices: list[str] = []
+
+        if agent.composition_mode != CompositionMode.CANNED_STRICT:
+            preamble_choices = [
+                "Hey there!",
+                "Just a moment.",
+                "Hello.",
+                "Sorry to hear that.",
+                "Definitely.",
+                "Let me check that for you.",
+            ]
+
+            preamble_choices_text = "".join([f"\n- {choice}" for choice in preamble_choices])
+
+            instructions = f"""\
+You must not assume anything about how to handle the interaction in any way, shape, or form, beyond just generating the right, nuanced preamble message.
+
+Example preamble messages:
+{preamble_choices_text}
+etc.
+
+Basically, the preamble is something very short that continues the interaction naturally, without committing to any later action or response.
+We leave that later response to another agent. Make sure you understand this.
+
+You must generate the preamble message. You must produce a JSON object with a single key, "preamble", holding the preamble message as a string.
+"""
+        else:
+            preamble_responses = [
+                u
+                for u in await self._entity_queries.find_canned_responses_for_context(
+                    agent_id=agent.id,
+                    journeys=journeys,
+                )
+                if Tag.preamble() in u.tags
+            ]
+
+            preamble_choices = []
+
+            for u in preamble_responses:
+                try:
+                    rendered_response = await self._render_response(
+                        context=context,
+                        response=u.value,
+                    )
+
+                    preamble_choices.append(rendered_response)
+                except Exception as exc:
+                    self._logger.error(
+                        f"Failed to pre-render preamble response for matching '{u.id}' ('{u.value}')"
+                    )
+                    self._logger.error(
+                        f"Preamble response rendering failed: {traceback.format_exception(exc)}"
+                    )
+
+            if not preamble_choices:
+                return []
+
+            # LLMs are usually biased toward the last choices, so we shuffle the list.
+            shuffle(preamble_choices)
+
+            preamble_choices_text = "".join([f'\n- "{c}"' for c in preamble_choices])
+
+            instructions = f"""\
+These are the preamble messages you can choose from. You must ONLY choose one of these: ###
+{preamble_choices_text}
+###
+
+Basically, the preamble is something very short that continues the interaction naturally, without committing to any later action or response.
+We leave that later response to another agent. Make sure you understand this.
+
+Instructions:
+- Note that some of the choices are more generic, and some are more specific to a particular scenario.
+- If you're unsure what to choose --> prefer to go with a more generic, bland choice. This should be 80% of cases.
+  Examples of generic choices: "Hey there!", "Just a moment.", "Hello.", "Got it."
+- If you see clear value in saying something more specific and nuanced --> then go with a more specific choice. This should be 20% or less of cases.
+  Examples of specific choices: "Let me check that for you.", "Sorry to hear that.", "Thanks for your patience."
+
+You must now choose the preamble message. You must produce a JSON object with a single key, "preamble", holding the preamble message as a string,
+EXACTLY as it is given (pay attention to subtleties like punctuation and copy your choice EXACTLY as it is given above).
+"""
+
+        prompt_builder.add_section(
+            name="canned-response-fluid-preamble-instructions",
+            template="""\
+You are an AI agent that is expected to generate a preamble message for the customer.
+
+The actual message will be sent later by a smarter agent. Your job is only to generate the right preamble in order to save time.
+
+{composition_mode_specific_instructions}
+
+You will now be given the current state of the interaction to which you must generate the next preamble message.
+""",
+            props={
+                "composition_mode_specific_instructions": instructions,
+                "composition_mode": agent.composition_mode,
+                "preamble_choices": preamble_choices,
+            },
+        )
+
+        prompt_builder.add_interaction_history(interaction_history)
 
         last_known_event_offset = interaction_history[-1].offset if interaction_history else -1
 
@@ -475,57 +612,29 @@ class UtteranceSelector(MessageEventComposer):
             },
         )
 
-        prompt_builder = PromptBuilder(
-            on_build=lambda prompt: self._logger.debug(f"Utterance Preamble Prompt:\n{prompt}")
-        )
-
-        prompt_builder.add_agent_identity(agent)
-
-        prompt_builder.add_section(
-            name="utterance-fluid-preamble-instructions",
-            template="""\
-You are an AI agent that is expected to generate a preamble message for the customer.
-
-The actual message will be sent later by a smarter agent. Your job is only to generate the right preamble in order to save time.
-You must not assume anything about how to handle the interaction in any way, shape, or form, beyond just generating the right, nuanced preamble message.
-
-Example preamble messages:
-- "Hey there!"
-- "Just a moment."
-- "Hello."
-- "Sorry to hear that."
-- "Definitely."
-- "Let me check that for you."
-etc.
-
-Basically, the preamble is something very short that continues the interaction naturally, without committing to any later action or response.
-We leave that later response to another agent. Make sure you understand this.
-
-You must generate the preamble message. You must produce a JSON object with a single key, "preamble", holding the preamble message as a string.
-
-You will now be given the current state of the interaction to which you must generate the next preamble message.
-""",
-            props={},
-        )
-
-        prompt_builder.add_interaction_history(interaction_history)
-
-        response = await self._utterance_fluid_preamble_generator.generate(
+        canrep = await self._canrep_fluid_preamble_generator.generate(
             prompt=prompt_builder, hints={"temperature": 0.1}
         )
 
-        self._logger.debug(
-            f"Utterance Preamble Completion:\n{response.content.model_dump_json(indent=2)}"
+        self._logger.trace(
+            f"Canned Response Preamble Completion:\n{canrep.content.model_dump_json(indent=2)}"
         )
+
+        if agent.composition_mode == CompositionMode.CANNED_STRICT:
+            if canrep.content.preamble not in preamble_choices:
+                self._logger.error(
+                    f"Selected preamble '{canrep.content.preamble}' is not in the list of available preamble canned_responses."
+                )
+                return []
 
         emitted_event = await event_emitter.emit_message_event(
             correlation_id=f"{self._correlator.correlation_id}.preamble",
-            data=response.content.preamble,
+            data=canrep.content.preamble,
         )
 
         return [
             MessageEventComposition(
-                generation_info={"message": response.info},
+                generation_info={"message": canrep.info},
                 events=[emitted_event],
             )
         ]
@@ -548,72 +657,59 @@ You will now be given the current state of the interaction to which you must gen
         latch: Optional[CancellationSuppressionLatch] = None,
     ) -> Sequence[MessageEventComposition]:
         with self._logger.scope("MessageEventComposer"):
-            try:
-                with self._logger.scope("UtteranceSelector"):
-                    with self._logger.operation("Utterance selection and rendering"):
-                        return await self._do_generate_events(
-                            event_emitter=event_emitter,
-                            agent=agent,
-                            customer=customer,
-                            context_variables=context_variables,
-                            interaction_history=interaction_history,
-                            terms=terms,
-                            ordinary_guideline_matches=ordinary_guideline_matches,
-                            journeys=journeys,
-                            capabilities=capabilities,
-                            tool_enabled_guideline_matches=tool_enabled_guideline_matches,
-                            tool_insights=tool_insights,
-                            staged_events=staged_events,
-                            latch=latch,
-                        )
-            except FluidUtteranceFallback:
-                return await self._message_generator.generate_response(
-                    event_emitter,
-                    agent,
-                    customer,
-                    context_variables,
-                    interaction_history,
-                    terms,
-                    capabilities,
-                    ordinary_guideline_matches,
-                    tool_enabled_guideline_matches,
-                    journeys,
-                    tool_insights,
-                    staged_events,
-                    latch,
-                )
+            with self._logger.scope("CannedResponseGenerator"):
+                with self._logger.operation("Canned response selection and rendering"):
+                    return await self._do_generate_events(
+                        event_emitter=event_emitter,
+                        agent=agent,
+                        customer=customer,
+                        context_variables=context_variables,
+                        interaction_history=interaction_history,
+                        terms=terms,
+                        ordinary_guideline_matches=ordinary_guideline_matches,
+                        journeys=journeys,
+                        capabilities=capabilities,
+                        tool_enabled_guideline_matches=tool_enabled_guideline_matches,
+                        tool_insights=tool_insights,
+                        staged_events=staged_events,
+                        latch=latch,
+                    )
 
-    async def _get_relevant_utterances(
+    async def _get_relevant_canned_responses(
         self,
-        context: UtteranceContext,
-    ) -> list[Utterance]:
-        stored_utterances = await self._entity_queries.find_utterances_for_context(
-            agent_id=context.agent.id,
-            journeys=context.journeys,
-        )
+        context: CannedResponseContext,
+    ) -> list[CannedResponse]:
+        stored_responses = [
+            u
+            for u in await self._entity_queries.find_canned_responses_for_context(
+                agent_id=context.agent.id,
+                journeys=context.journeys,
+            )
+            if Tag.preamble() not in u.tags
+        ]
 
-        # Add utterances from staged tool events (transient)
-        utterances_by_staged_event: list[Utterance] = []
+        # Add responses from staged tool events (transient)
+        responses_by_staged_event: list[CannedResponse] = []
         for event in context.staged_events:
             if event.kind == EventKind.TOOL:
                 event_data: dict[str, Any] = cast(dict[str, Any], event.data)
                 tool_calls: list[Any] = cast(list[Any], event_data.get("tool_calls", []))
                 for tool_call in tool_calls:
-                    utterances_by_staged_event.extend(
-                        Utterance(
-                            id=Utterance.TRANSIENT_ID,
+                    responses_by_staged_event.extend(
+                        CannedResponse(
+                            id=CannedResponse.TRANSIENT_ID,
                             value=f.value,
                             fields=f.fields,
                             creation_utc=datetime.now(),
                             tags=[],
-                            queries=[],
+                            signals=[],
                         )
-                        for f in tool_call["result"].get("utterances", [])
+                        for f in tool_call["result"].get("canned_responses", [])
                     )
 
-        all_candidates = [*stored_utterances, *utterances_by_staged_event]
+        all_candidates = [*stored_responses, *responses_by_staged_event]
 
-        # Filter out utterances that contain references to tool-based data
+        # Filter out responses that contain references to tool-based data
         # if that data does not exist in the session's context.
         all_tool_calls = chain.from_iterable(
             [
@@ -631,21 +727,21 @@ You will now be given the current state of the interaction to which you must gen
         )
 
         all_available_fields = list(
-            chain.from_iterable(tc["result"]["utterance_fields"] for tc in all_tool_calls)
+            chain.from_iterable(tc["result"]["canned_response_fields"] for tc in all_tool_calls)
         )
 
         all_available_fields.extend(("std", "generative"))
 
-        relevant_utterances = []
+        relevant_responses = []
 
         for u in all_candidates:
-            if u.id not in self._cached_utterance_fields:
-                self._cached_utterance_fields[u.id] = _get_utterance_template_fields(u.value)
+            if u.id not in self._cached_response_fields:
+                self._cached_response_fields[u.id] = _get_response_template_fields(u.value)
 
-            if all(field in all_available_fields for field in self._cached_utterance_fields[u.id]):
-                relevant_utterances.append(u)
+            if all(field in all_available_fields for field in self._cached_response_fields[u.id]):
+                relevant_responses.append(u)
 
-        return relevant_utterances
+        return relevant_responses
 
     async def _do_generate_events(
         self,
@@ -673,7 +769,7 @@ You will now be given the current state of the interaction to which you must gen
             self._logger.info("Skipping response; interaction is empty and there are no guidelines")
             return []
 
-        context = UtteranceContext(
+        context = CannedResponseContext(
             event_emitter=event_emitter,
             agent=agent,
             customer=customer,
@@ -688,25 +784,21 @@ You will now be given the current state of the interaction to which you must gen
             staged_events=staged_events,
         )
 
-        utterances = await self._get_relevant_utterances(context)
+        responses = await self._get_relevant_canned_responses(context)
 
-        if not utterances and agent.composition_mode == CompositionMode.FLUID_UTTERANCE:
-            self._logger.warning("No utterances found; falling back to fluid generation")
-            raise FluidUtteranceFallback()
-
-        generation_attempt_temperatures = {
-            0: 0.1,
-            1: 0.05,
-            2: 0.2,
-        }
+        generation_attempt_temperatures = (
+            self._optimization_policy.get_message_generation_retry_temperatures(
+                hints={"type": "canned-response-selection"}
+            )
+        )
 
         last_generation_exception: Exception | None = None
 
         for generation_attempt in range(3):
             try:
-                generation_info, result = await self._generate_utterance(
+                generation_info, result = await self._generate_response(
                     context,
-                    utterances,
+                    responses,
                     agent.composition_mode,
                     temperature=generation_attempt_temperatures[generation_attempt],
                 )
@@ -727,7 +819,7 @@ You will now be given the current state of the interaction to which you must gen
                                 message=m,
                                 participant=Participant(id=agent.id, display_name=agent.name),
                                 draft=result.draft,
-                                utterances=result.utterances,
+                                canned_responses=result.responses,
                             ),
                         )
 
@@ -784,8 +876,6 @@ You will now be given the current state of the interaction to which you must gen
                 else:
                     self._logger.debug("Skipping response; no response deemed necessary")
                     return [MessageEventComposition(generation_info, [])]
-            except FluidUtteranceFallback:
-                raise
             except Exception as exc:
                 self._logger.warning(
                     f"Generation attempt {generation_attempt} failed: {traceback.format_exception(exc)}"
@@ -801,7 +891,9 @@ You will now be given the current state of the interaction to which you must gen
         guideline_representations: dict[GuidelineId, GuidelineInternalRepresentation],
     ) -> str:
         all_matches = [
-            match for match in chain(ordinary, tool_enabled) if match.guideline.content.action
+            match
+            for match in chain(ordinary, tool_enabled)
+            if internal_representation(match.guideline).action
         ]
 
         if not all_matches:
@@ -813,7 +905,7 @@ However, in this case, no special behavioral guidelines were provided.
         agent_intention_guidelines = []
 
         for i, p in enumerate(all_matches, start=1):
-            if p.guideline.content.action:
+            if internal_representation(p.guideline).action:
                 guideline = f"Guideline #{i}) When {guideline_representations[p.guideline.id].condition}, then {guideline_representations[p.guideline.id].action}"
                 guideline += f"\n    [Priority (1-10): {p.score}; Rationale: {p.rationale}]"
                 if p.guideline.metadata.get("agent_intention_condition"):
@@ -860,7 +952,7 @@ These guidelines have already been pre-filtered based on the interaction's conte
 
     def _format_shots(
         self,
-        shots: Sequence[UtteranceSelectorDraftShot],
+        shots: Sequence[CannedResponseGeneratorDraftShot],
     ) -> str:
         return "\n".join(
             f"""
@@ -873,7 +965,7 @@ Example {i} - {shot.description}: ###
 
     def _format_shot(
         self,
-        shot: UtteranceSelectorDraftShot,
+        shot: CannedResponseGeneratorDraftShot,
     ) -> str:
         return f"""
 - **Expected Result**:
@@ -894,8 +986,8 @@ Example {i} - {shot.description}: ###
         tool_enabled_guideline_matches: Mapping[GuidelineMatch, Sequence[ToolId]],
         staged_events: Sequence[EmittedEvent],
         tool_insights: ToolInsights,
-        utterances: Sequence[Utterance],
-        shots: Sequence[UtteranceSelectorDraftShot],
+        responses: Sequence[CannedResponse],
+        shots: Sequence[CannedResponseGeneratorDraftShot],
     ) -> PromptBuilder:
         guideline_representations = {
             m.guideline.id: internal_representation(m.guideline)
@@ -903,11 +995,11 @@ Example {i} - {shot.description}: ###
         }
 
         builder = PromptBuilder(
-            on_build=lambda prompt: self._logger.debug(f"Utterance Draft Prompt:\n{prompt}")
+            on_build=lambda prompt: self._logger.trace(f"Canned response Draft Prompt:\n{prompt}")
         )
 
         builder.add_section(
-            name="utterance-selector-draft-general-instructions",
+            name="canned-response-generator-draft-general-instructions",
             template="""
 GENERAL INSTRUCTIONS
 -----------------
@@ -923,7 +1015,7 @@ Later in this prompt, you'll be provided with behavioral guidelines and other co
         builder.add_agent_identity(agent)
         builder.add_customer_identity(customer)
         builder.add_section(
-            name="utterance-selector-draft-task-description",
+            name="canned-response-generator-draft-task-description",
             template="""
 TASK DESCRIPTION:
 -----------------
@@ -942,15 +1034,14 @@ Always abide by the following general principles (note these are not the "guidel
             [event.kind != EventKind.MESSAGE for event in interaction_history]
         ):
             builder.add_section(
-                name="utterance-selector-draft-initial-message-instructions",
+                name="canned-response-generator-draft-initial-message-instructions",
                 template="""
 The interaction with the user has just began, and no messages were sent by either party.
-If told so by a guideline or some other contextual condition, send the first message. Otherwise, do not produce a reply (utterance is null).
+If told so by a guideline or some other contextual condition, send the first message. Otherwise, do not produce a reply (canned response is null).
 If you decide not to emit a message, output the following:
 {{
     "last_message_of_user": "<user's last message>",
     "guidelines": [<list of strings- a re-statement of all guidelines>],
-    "journey_state": "<current state of the journey(s), if any>",
     "insights": [<list of strings- up to 3 original insights>],
     "response_preamble_that_was_already_sent": null,
     "response_body": null
@@ -962,7 +1053,7 @@ Otherwise, follow the rest of this prompt to choose the content of your response
 
         else:
             builder.add_section(
-                name="utterance-selector-draft-ongoing-interaction-instructions",
+                name="canned-response-generator-draft-ongoing-interaction-instructions",
                 template="""
 Since the interaction with the user is already ongoing, always produce a reply to the user's last message.
 The only exception where you may not produce a reply (i.e., setting message = null) is if the user explicitly asked you not to respond to their message.
@@ -972,7 +1063,7 @@ In all other cases, even if the user is indicating that the conversation is over
             )
 
         builder.add_section(
-            name="utterance-selector-draft-revision-mechanism",
+            name="canned-response-generator-draft-revision-mechanism",
             template="""
 RESPONSE MECHANISM
 ------------------
@@ -1011,7 +1102,7 @@ In cases of conflict, prioritize the business's values and ensure your decisions
 """,
         )
         builder.add_section(
-            name="utterance-selector-draft-examples",
+            name="canned-response-generator-draft-examples",
             template="""
 EXAMPLES
 -----------------
@@ -1025,7 +1116,6 @@ EXAMPLES
         builder.add_glossary(terms)
         builder.add_context_variables(context_variables)
         builder.add_capabilities_for_message_generation(capabilities)
-        builder.add_journeys(journeys)
         builder.add_guidelines_for_message_generation(
             ordinary_guideline_matches,
             tool_enabled_guideline_matches,
@@ -1036,13 +1126,13 @@ EXAMPLES
 
         if tool_insights.missing_data:
             builder.add_section(
-                name="utterance-selector-draft-missing-data-for-tools",
+                name="canned-response-generator-draft-missing-data-for-tools",
                 template="""
 MISSING REQUIRED DATA FOR TOOL CALLS:
 -------------------------------------
 The following is a description of missing data that has been deemed necessary
-in order to run tools. The tools would have run, if they only had this data available.
-If it makes sense in the current state of the interaction, you may choose to inform the user about this missing data: ###
+in order to run tools. The tools needed to run at this stage would have run if they only had this data available.
+If it makes sense in the current state of the interaction, inform the user about this missing data: ###
 {formatted_missing_data}
 ###
 """,
@@ -1064,7 +1154,7 @@ If it makes sense in the current state of the interaction, you may choose to inf
 
         if tool_insights.invalid_data:
             builder.add_section(
-                name="utterance-selector-invalid-data-for-tools",
+                name="canned-response-generator-invalid-data-for-tools",
                 template="""
 INVALID DATA FOR TOOL CALLS:
 -------------------------------------
@@ -1091,7 +1181,7 @@ You should inform the user about this invalid data: ###
             )
 
         builder.add_section(
-            name="utterance-selector-output-format",
+            name="canned-response-generator-output-format",
             template="""
 Produce a valid JSON object according to the following spec. Use the values provided as follows, and only replace those in <angle brackets> with appropriate values: ###
 
@@ -1106,12 +1196,11 @@ Produce a valid JSON object according to the following spec. Use the values prov
                 "guidelines": [
                     g
                     for g in chain(ordinary_guideline_matches, tool_enabled_guideline_matches)
-                    if g.guideline.content.action
+                    if internal_representation(g.guideline).action
                 ],
                 "guideline_representations": guideline_representations,
             },
         )
-
         return builder
 
     def _get_draft_output_format(
@@ -1155,14 +1244,13 @@ Produce a valid JSON object according to the following spec. Use the values prov
             last_user_message = ""
 
         guidelines_list_text = ", ".join(
-            [f'"{g.guideline}"' for g in guidelines if g.guideline.content.action]
+            [f'"{g.guideline}"' for g in guidelines if internal_representation(g.guideline).action]
         )
 
         return f"""
 {{
     "last_message_of_user": "{last_user_message}",
     "guidelines": [{guidelines_list_text}],
-    "journey_state": "<current state of the journey(s), if any>",
     "insights": [<Up to 3 original insights to adhere to>],
     "response_preamble_that_was_already_sent": "{agent_preamble}",
     "response_body": "<response message text (that would immediately follow the preamble)>"
@@ -1171,9 +1259,9 @@ Produce a valid JSON object according to the following spec. Use the values prov
 
     def _build_selection_prompt(
         self,
-        context: UtteranceContext,
+        context: CannedResponseContext,
         draft_message: str,
-        utterances: Sequence[tuple[UtteranceId, str]],
+        canned_responses: Sequence[tuple[CannedResponseId, str]],
     ) -> PromptBuilder:
         guideline_representations = {
             m.guideline.id: internal_representation(m.guideline)
@@ -1183,25 +1271,29 @@ Produce a valid JSON object according to the following spec. Use the values prov
         }
 
         builder = PromptBuilder(
-            on_build=lambda prompt: self._logger.debug(f"Utterance Selection Prompt:\n{prompt}")
+            on_build=lambda prompt: self._logger.trace(
+                f"Canned Response Selection Prompt:\n{prompt}"
+            )
         )
 
         if context.guidelines:
             formatted_guidelines = "In choosing the template, there are 2 cases. 1) There is a single, clear match. 2) There are multiple candidates for a match. In the second care, you may also find that there are multiple templates that overlap with the draft message in different ways. In those cases, you will have to decide which part (which overlap) you prioritize. When doing so, your prioritization for choosing between different overlapping templates should try to maximize adherence to the following behavioral guidelines: ###\n"
 
-            for match in [g for g in context.guidelines if g.guideline.content.action]:
+            for match in [
+                g for g in context.guidelines if internal_representation(g.guideline).action
+            ]:
                 formatted_guidelines += f"\n- When {guideline_representations[match.guideline.id].condition}, then {guideline_representations[match.guideline.id].action}."
 
             formatted_guidelines += "\n###"
         else:
             formatted_guidelines = ""
 
-        formatted_utterances = "\n".join(
-            [f'Template ID: {u[0]} """\n{u[1]}\n"""' for u in utterances]
+        formatted_canreps = "\n".join(
+            [f'Template ID: {u[0]} """\n{u[1]}\n"""' for u in canned_responses]
         )
 
         builder.add_section(
-            name="utterance-selector-selection-task-description",
+            name="canned-response-generator-selection-task-description",
             template="""
 1. You are an AI agent who is part of a system that interacts with a user.
 2. A draft reply to the user has been generated by a human operator.
@@ -1216,10 +1308,10 @@ Produce a valid JSON object according to the following spec. Use the values prov
         builder.add_interaction_history(context.interaction_history)
 
         builder.add_section(
-            name="utterance-selector-selection-inputs",
+            name="canned-response-generator-selection-inputs",
             template="""
 Pre-approved reply templates: ###
-{formatted_utterances}
+{formatted_canned_responses}
 ###
 
 {formatted_guidelines}
@@ -1238,9 +1330,11 @@ Output a JSON object with three properties:
 """,
             props={
                 "draft_message": draft_message,
-                "utterances": utterances,
-                "formatted_utterances": formatted_utterances,
-                "guidelines": [g for g in context.guidelines if g.guideline.content.action],
+                "canned_responses": canned_responses,
+                "formatted_canned_responses": formatted_canreps,
+                "guidelines": [
+                    g for g in context.guidelines if internal_representation(g.guideline).action
+                ],
                 "formatted_guidelines": formatted_guidelines,
                 "composition_mode": context.agent.composition_mode,
                 "guideline_representations": guideline_representations,
@@ -1248,21 +1342,20 @@ Output a JSON object with three properties:
         )
         return builder
 
-    async def _generate_utterance(
+    async def _generate_response(
         self,
-        context: UtteranceContext,
-        utterances: Sequence[Utterance],
+        context: CannedResponseContext,
+        canned_responses: Sequence[CannedResponse],
         composition_mode: CompositionMode,
         temperature: float,
-    ) -> tuple[Mapping[str, GenerationInfo], Optional[_UtteranceSelectionResult]]:
+    ) -> tuple[Mapping[str, GenerationInfo], Optional[_CannedResponseSelectionResult]]:
         # This will be needed throughout the process for emitting status events
         last_known_event_offset = (
             context.interaction_history[-1].offset if context.interaction_history else -1
         )
 
         direct_draft_output_mode = (
-            not utterances
-            and context.agent.composition_mode == CompositionMode.COMPOSITED_UTTERANCE
+            not canned_responses and context.agent.composition_mode != CompositionMode.CANNED_STRICT
         )
 
         # Step 1: Generate the draft message
@@ -1278,7 +1371,7 @@ Output a JSON object with three properties:
             tool_enabled_guideline_matches=context.tool_enabled_guideline_matches,
             staged_events=context.staged_events,
             tool_insights=context.tool_insights,
-            utterances=utterances,
+            responses=canned_responses,
             shots=await self.shots(context.agent.composition_mode),
         )
 
@@ -1292,13 +1385,13 @@ Output a JSON object with three properties:
                 },
             )
 
-        draft_response = await self._utterance_draft_generator.generate(
+        draft_response = await self._canrep_draft_generator.generate(
             prompt=draft_prompt,
             hints={"temperature": temperature},
         )
 
-        self._logger.debug(
-            f"Utterance Draft Completion:\n{draft_response.content.model_dump_json(indent=2)}"
+        self._logger.trace(
+            f"Canned Response Draft Completion:\n{draft_response.content.model_dump_json(indent=2)}"
         )
 
         if not draft_response.content.response_body:
@@ -1307,10 +1400,10 @@ Output a JSON object with three properties:
         if direct_draft_output_mode:
             return {
                 "draft": draft_response.info,
-            }, _UtteranceSelectionResult(
+            }, _CannedResponseSelectionResult(
                 message=draft_response.content.response_body,
                 draft=draft_response.content.response_body,
-                utterances=[],
+                responses=[],
             )
 
         await context.event_emitter.emit_status_event(
@@ -1322,139 +1415,136 @@ Output a JSON object with three properties:
             },
         )
 
-        # Step 2: Select the most relevant utterance templates based on the draft message
-        top_relevant_utterances = await self._utterance_store.find_relevant_utterances(
-            query=draft_response.content.response_body,
-            available_utterances=utterances,
-            max_count=10,
-        )
+        # Step 2: Select the most relevant canned response templates based on the draft message
+        with self._logger.operation("Retrieving top relevant canned response templates"):
+            top_relevant_canreps = await self._canned_response_store.find_relevant_canned_responses(
+                query=draft_response.content.response_body,
+                available_canned_responses=canned_responses,
+                max_count=10,
+            )
 
         # Step 3: Pre-render these templates so that matching works better
-        rendered_utterances = []
+        rendered_canreps: list[tuple[CannedResponseId, str]] = []
 
-        for u in top_relevant_utterances:
+        for u in top_relevant_canreps:
             try:
-                rendered_utterance = await self._render_utterance(context, u.value)
-                rendered_utterances.append((u.id, rendered_utterance))
+                rendered_canreps.append((u.id, await self._render_response(context, u.value)))
             except Exception as exc:
                 self._logger.error(
-                    f"Failed to pre-render utterance for matching '{u.id}' ('{u.value}')"
+                    f"Failed to pre-render canned response for matching '{u.id}' ('{u.value}')"
                 )
-                self._logger.error(f"Utterance rendering failed: {traceback.format_exception(exc)}")
+                self._logger.error(
+                    f"Canned Response rendering failed: {traceback.format_exception(exc)}"
+                )
 
-        # Step 4: Try to match the draft message with one of the rendered utterances
-        selection_response = await self._utterance_selection_generator.generate(
+        # Step 4.1: In composited mode, recompose the draft message with the style of the rendered canned responses
+        if composition_mode == CompositionMode.CANNED_COMPOSITED:
+            recomposition_generation_info, composited_message = await self._recompose(
+                context=context,
+                draft_message=draft_response.content.response_body,
+                reference_messages=[u[1] for u in rendered_canreps],
+            )
+
+            return {
+                "draft": draft_response.info,
+                "composition": recomposition_generation_info,
+            }, _CannedResponseSelectionResult(
+                message=composited_message,
+                draft=draft_response.content.response_body,
+                responses=[],
+            )
+
+        # Step 4.2: In non-composited mode, try to match the draft message with one of the rendered canned responses
+        selection_response = await self._canrep_generation_generator.generate(
             prompt=self._build_selection_prompt(
                 context=context,
                 draft_message=draft_response.content.response_body,
-                utterances=rendered_utterances,
+                canned_responses=rendered_canreps,
             ),
             hints={"temperature": 0.1},
         )
 
-        self._logger.debug(
-            f"Utterance Selection Completion:\n{selection_response.content.model_dump_json(indent=2)}"
+        self._logger.trace(
+            f"Canned Response Selection Completion:\n{selection_response.content.model_dump_json(indent=2)}"
         )
 
         # Step 5: Respond based on the match quality
+
+        # Step 5.1: Assuming no match or a low-quality match
         if (
             selection_response.content.match_quality not in ["partial", "high"]
             or not selection_response.content.chosen_template_id
         ):
-            if composition_mode == CompositionMode.STRICT_UTTERANCE:
+            if composition_mode == CompositionMode.CANNED_STRICT:
+                # Return a no-match message
                 self._logger.warning(
-                    "Failed to find relevant utterances. Please review utterance selection prompt and completion."
+                    "Failed to find relevant canned responses. Please review canned response selection prompt and completion."
                 )
 
                 return {
                     "draft": draft_response.info,
                     "selection": selection_response.info,
-                }, _UtteranceSelectionResult.no_match(draft=draft_response.content.response_body)
+                }, _CannedResponseSelectionResult.no_match(
+                    draft=draft_response.content.response_body
+                )
             else:
+                # Return the draft message as the response
                 return {
                     "draft": draft_response.info,
                     "selection": selection_response.info,
-                }, _UtteranceSelectionResult(
+                }, _CannedResponseSelectionResult(
                     message=draft_response.content.response_body,
                     draft=draft_response.content.response_body,
-                    utterances=[],
+                    responses=[],
                 )
 
+        # Step 5.2: Assuming a partial match in non-strict mode
         if (
             selection_response.content.match_quality == "partial"
-            and composition_mode == CompositionMode.FLUID_UTTERANCE
+            and composition_mode != CompositionMode.CANNED_STRICT
         ):
+            # Return the draft message as the response
             return {
                 "draft": draft_response.info,
                 "selection": selection_response.info,
-            }, _UtteranceSelectionResult(
+            }, _CannedResponseSelectionResult(
                 message=draft_response.content.response_body,
                 draft=draft_response.content.response_body,
-                utterances=[],
+                responses=[],
             )
 
-        utterance_id = UtteranceId(selection_response.content.chosen_template_id)
+        # Step 5.3: Assuming a high-quality match or a partial match in strict mode
+        canrep_id = CannedResponseId(selection_response.content.chosen_template_id)
+        rendered_canned_response = next(
+            (value for uid, value in rendered_canreps if uid == canrep_id),
+            None,
+        )
 
-        utterance = next((u.value for u in utterances if u.id == utterance_id), None)
-
-        if not utterance:
+        if not rendered_canned_response:
             self._logger.error(
-                "Invalid utterance ID choice. Please review utterance selection prompt and completion."
+                "Invalid canned response ID choice. Please review canned response selection prompt and completion."
             )
 
             return {
                 "draft": draft_response.info,
                 "selection": selection_response.info,
-            }, _UtteranceSelectionResult.no_match(draft=draft_response.content.response_body)
+            }, _CannedResponseSelectionResult.no_match(draft=draft_response.content.response_body)
 
-        try:
-            rendered_utterance = await self._render_utterance(context, utterance)
-        except Exception as exc:
-            self._logger.error(f"Failed to render utterance '{utterance_id}' ('{utterance}')")
-            self._logger.error(f"Utterance rendering failed: {traceback.format_exception(exc)}")
+        return {
+            "draft": draft_response.info,
+            "selection": selection_response.info,
+        }, _CannedResponseSelectionResult(
+            message=rendered_canned_response,
+            draft=draft_response.content.response_body,
+            responses=[(canrep_id, rendered_canned_response)],
+        )
 
-            return {
-                "draft": draft_response.info,
-                "selection": selection_response.info,
-            }, _UtteranceSelectionResult.no_match(draft=draft_response.content.response_body)
-
-        match composition_mode:
-            case CompositionMode.COMPOSITED_UTTERANCE if (
-                selection_response.content.match_quality != "high"
-            ):
-                recomposition_generation_info, recomposed_utterance = await self._recompose(
-                    context,
-                    draft_response.content.response_body,
-                    rendered_utterance,
-                )
-
-                return {
-                    "draft": draft_response.info,
-                    "selection": selection_response.info,
-                    "composition": recomposition_generation_info,
-                }, _UtteranceSelectionResult(
-                    message=recomposed_utterance,
-                    draft=draft_response.content.response_body,
-                    utterances=[(utterance_id, utterance)],
-                )
-            case _:
-                return {
-                    "draft": draft_response.info,
-                    "selection": selection_response.info,
-                }, _UtteranceSelectionResult(
-                    message=rendered_utterance,
-                    draft=draft_response.content.response_body,
-                    utterances=[(utterance_id, utterance)],
-                )
-
-        raise Exception("Unsupported composition mode")
-
-    async def _render_utterance(self, context: UtteranceContext, utterance: str) -> str:
+    async def _render_response(self, context: CannedResponseContext, response: str) -> str:
         args = {}
 
-        for field_name in _get_utterance_template_fields(utterance):
+        for field_name in _get_response_template_fields(response):
             success, value = await self._field_extractor.extract(
-                utterance,
+                response,
                 field_name,
                 context,
             )
@@ -1462,40 +1552,44 @@ Output a JSON object with three properties:
             if success:
                 args[field_name] = value
             else:
-                self._logger.error(f"Utterance field extraction: missing '{field_name}'")
-                raise KeyError(f"Missing field '{field_name}' in utterance")
+                self._logger.error(f"CannedResponse field extraction: missing '{field_name}'")
+                raise KeyError(f"Missing field '{field_name}' in canned response")
 
-        return jinja2.Template(utterance).render(**args)
+        return jinja2.Template(response).render(**args)
 
     async def _recompose(
         self,
-        context: UtteranceContext,
+        context: CannedResponseContext,
         draft_message: str,
-        reference_message: str,
+        reference_messages: list[str],
     ) -> tuple[GenerationInfo, str]:
         builder = PromptBuilder(
-            on_build=lambda prompt: self._logger.debug(f"Composition Prompt:\n{prompt}")
+            on_build=lambda prompt: self._logger.trace(f"Composition Prompt:\n{prompt}")
+        )
+
+        reference_messages_text = "\n\n".join(
+            [f"{i + 1}) {msg}" for i, msg in enumerate(reference_messages)]
         )
 
         builder.add_agent_identity(context.agent)
 
         builder.add_section(
-            name="utterance-selector-composition",
+            name="canned-response-generator-composition",
             template="""\
 Task Description
 ----------------
-You are given two messages:
-1. Draft message
-2. Style reference message
+You are given two message types:
+1. A single draft message
+2. One or more style reference messages
 
 The draft message contains what should be said right now.
-The style reference message teaches you what communication style to try to copy.
+The style reference messages teach you what communication style to try to copy.
 
-You must say what the draft message says, but capture the tone and style of the style reference message precisely.
+You must say what the draft message says, but capture the tone and style of the style reference messages precisely.
 
 Make sure NOT to add, remove, or hallucinate information nor add or remove key words (nouns, verbs) to the message.
 
-IMPORTANT NOTE: Always try to separate points in your message by 2 newlines (\\n\\n) — even if the reference message doesn't do so. You may do this zero or multiple times in the message, as needed. Pay extra attention to this requirement. For example, here's what you should separate:
+IMPORTANT NOTE: Always try to separate points in your message by 2 newlines (\\n\\n) — even if the reference messages don't do so. You may do this zero or multiple times in the message, as needed. Pay extra attention to this requirement. For example, here's what you should separate:
 1. Answering one thing and then another thing -- Put two newlines in between
 2. Answering one thing and then asking a follow-up question (e.g., Should I... / Can I... / Want me to... / etc.) -- Put two newlines in between
 3. An initial acknowledgement (Sure... / Sorry... / Thanks...) or greeting (Hey... / Good day...) and actual follow-up statements -- Put two newlines in between
@@ -1504,58 +1598,57 @@ Draft message: ###
 {draft_message}
 ###
 
-Style reference message: ###
-{reference_message}
+Style reference messages: ###
+{reference_messages_text}
 ###
 
-Respond with a JSON object {{ "revised_utterance": "<message_with_points_separated_by_double_newlines>" }}
+Respond with a JSON object {{ "revised_canned_response": "<message_with_points_separated_by_double_newlines>" }}
 """,
             props={
                 "draft_message": draft_message,
-                "reference_message": reference_message,
+                "reference_messages": reference_messages,
+                "reference_messages_text": reference_messages_text,
             },
         )
 
-        result = await self._utterance_composition_generator.generate(
+        result = await self._canrep_composition_generator.generate(
             builder,
             hints={"temperature": 1},
         )
 
-        self._logger.debug(f"Composition Completion:\n{result.content.model_dump_json(indent=2)}")
+        self._logger.trace(f"Composition Completion:\n{result.content.model_dump_json(indent=2)}")
 
-        return result.info, result.content.revised_utterance
-
-
-def shot_utterance_id(number: int) -> str:
-    return f"<example-only-utterance--{number}--do-not-use-in-your-completion>"
+        return result.info, result.content.revised_canned_response
 
 
-example_1_expected = UtteranceDraftSchema(
+def shot_canned_canned_response_id(number: int) -> str:
+    return f"<example-only-canned-response--{number}--do-not-use-in-your-completion>"
+
+
+example_1_expected = CannedResponseDraftSchema(
     last_message_of_user="Hi, I'd like an onion cheeseburger please.",
     guidelines=[
         "When the user chooses and orders a burger, then provide it",
         "When the user chooses specific ingredients on the burger, only provide those ingredients if we have them fresh in stock; otherwise, reject the order",
     ],
-    journey_state="Journey 1. Still need to stay in step 2 (choose ingredients for burger), as the user's choice is not available and I need to inform them about it",
     insights=[
-        "All of our cheese has expired and is currently out of stock",
+        "As appears in the tool results, all of our cheese has expired and is currently out of stock",
         "The user is a long-time user and we should treat him with extra respect",
     ],
     response_preamble_that_was_already_sent="Let me check",
     response_body="Unfortunately we're out of cheese. Would you like anything else instead?",
 )
 
-example_1_shot = UtteranceSelectorDraftShot(
-    composition_modes=[CompositionMode.FLUID_UTTERANCE],
+example_1_shot = CannedResponseGeneratorDraftShot(
+    composition_modes=[CompositionMode.CANNED_FLUID],
     description="A reply where one instruction was prioritized over another",
     expected_result=example_1_expected,
 )
 
 
-example_2_expected = UtteranceDraftSchema(
+example_2_expected = CannedResponseDraftSchema(
     last_message_of_user="Hi there, can I get something to drink? What do you have on tap?",
     guidelines=["When the user asks for a drink, check the menu and offer what's on it"],
-    journey_state="Journey 2. Still stuck in step 1 (take initial order), as I don't have the menu yet so I can't proceed from here",
     insights=[
         "According to contextual information about the user, this is their first time here",
         "There's no menu information in my context",
@@ -1564,41 +1657,20 @@ example_2_expected = UtteranceDraftSchema(
     response_body="I'm sorry, but I'm having trouble accessing our menu at the moment. This isn't a great first impression! Can I possibly help you with anything else?",
 )
 
-example_2_shot = UtteranceSelectorDraftShot(
+example_2_shot = CannedResponseGeneratorDraftShot(
     composition_modes=[
-        CompositionMode.STRICT_UTTERANCE,
-        CompositionMode.COMPOSITED_UTTERANCE,
-        CompositionMode.FLUID_UTTERANCE,
+        CompositionMode.CANNED_STRICT,
+        CompositionMode.CANNED_COMPOSITED,
+        CompositionMode.CANNED_FLUID,
     ],
     description="Non-adherence to guideline due to missing data",
     expected_result=example_2_expected,
 )
 
 
-example_3_expected = UtteranceDraftSchema(
-    last_message_of_user="Sure, I'll take the Pepsi",
-    guidelines=[],
-    journey_state="Journey 1. Moving from step 4 (offer drinks) to step 5 (order confirmation)",
-    insights=[],
-    response_preamble_that_was_already_sent="Great!",
-    response_body="So just to confirm, you'll have a cheeseburger with onions and a Pepsi, right?",
-)
-
-example_3_shot = UtteranceSelectorDraftShot(
-    composition_modes=[
-        CompositionMode.STRICT_UTTERANCE,
-        CompositionMode.COMPOSITED_UTTERANCE,
-        CompositionMode.FLUID_UTTERANCE,
-    ],
-    description="Avoiding repetitive responses—in this case, given that the previous response by the agent was 'I am sorry, could you please clarify your request?'",
-    expected_result=example_3_expected,
-)
-
-
-example_4_expected = UtteranceDraftSchema(
+example_3_expected = CannedResponseDraftSchema(
     last_message_of_user=("Hey, how can I contact customer support?"),
     guidelines=[],
-    journey_state=None,
     insights=[
         "When I cannot help with a topic, I should tell the user I can't help with it",
     ],
@@ -1606,22 +1678,21 @@ example_4_expected = UtteranceDraftSchema(
     response_body="Unfortunately, I cannot refer you to live customer support. Is there anything else I can help you with?",
 )
 
-example_4_shot = UtteranceSelectorDraftShot(
+example_3_shot = CannedResponseGeneratorDraftShot(
     composition_modes=[
-        CompositionMode.STRICT_UTTERANCE,
-        CompositionMode.COMPOSITED_UTTERANCE,
-        CompositionMode.FLUID_UTTERANCE,
+        CompositionMode.CANNED_STRICT,
+        CompositionMode.CANNED_COMPOSITED,
+        CompositionMode.CANNED_FLUID,
     ],
     description="An insight is derived and followed on not offering to help with something you don't know about",
-    expected_result=example_4_expected,
+    expected_result=example_3_expected,
 )
 
 
-_baseline_shots: Sequence[UtteranceSelectorDraftShot] = [
+_baseline_shots: Sequence[CannedResponseGeneratorDraftShot] = [
     example_1_shot,
     example_2_shot,
     example_3_shot,
-    example_4_shot,
 ]
 
-shot_collection = ShotCollection[UtteranceSelectorDraftShot](_baseline_shots)
+shot_collection = ShotCollection[CannedResponseGeneratorDraftShot](_baseline_shots)
